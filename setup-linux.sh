@@ -1,9 +1,10 @@
 #!/bin/bash
 
-# Script completo para configuração do ambiente de desenvolvimento Ubuntu
+# Script completo para configuração do ambiente de desenvolvimento Linux
 # Autor: Guilherme Celso (adaptado)
 # Descrição: Automatiza a instalação e a validação de ferramentas essenciais
-#            no Ubuntu e em derivados como o Linux Mint (apt/dpkg).
+#            no Ubuntu, em derivados como o Linux Mint (apt/dpkg)
+#            e no CachyOS/Arch (pacman; autojump vem do AUR via paru).
 
 set -Eeuo pipefail
 
@@ -19,12 +20,37 @@ print_warning() { echo -e "${YELLOW}⚠️  $1${NC}"; }
 print_error()   { echo -e "${RED}❌ $1${NC}"; }
 
 command_exists()    { command -v "$1" >/dev/null 2>&1; }
-package_installed() { dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q "install ok installed"; }
 docker_compose_exists() { command_exists docker && docker compose version >/dev/null 2>&1; }
+
+# Gerenciador de pacotes: "apt" ou "pacman", definido na etapa 0.
+PKG_MANAGER=""
+
+package_installed() {
+    if [ "$PKG_MANAGER" = pacman ]; then
+        pacman -Q "$1" >/dev/null 2>&1
+    else
+        dpkg-query -W -f='${Status}' "$1" 2>/dev/null | grep -q "install ok installed"
+    fi
+}
 
 # apt sem prompts interativos (ex.: debconf, reinício de serviços).
 export DEBIAN_FRONTEND=noninteractive
-apt_install() { sudo -E apt-get install -y "$@"; }
+pkg_install() {
+    if [ "$PKG_MANAGER" = apt ]; then
+        sudo -E apt-get install -y "$@"
+    else
+        sudo pacman -S --needed --noconfirm "$@"
+    fi
+}
+
+# Nomes de pacote que diferem entre apt e pacman: pkg_install_as <nome-apt> <nome-pacman>
+pkg_install_as() {
+    if [ "$PKG_MANAGER" = apt ]; then
+        pkg_install "$1"
+    else
+        pkg_install "$2"
+    fi
+}
 
 # ====================================
 # VALIDAÇÃO ITEM A ITEM
@@ -81,18 +107,17 @@ check_node() {
 check_npm()       { command_exists npm; }
 check_zsh()       { command_exists zsh; }
 check_omz()       { [ -f "$HOME/.oh-my-zsh/oh-my-zsh.sh" ]; }
-check_diodon()    { package_installed diodon && command_exists diodon; }
 check_zsh_login_shell() {
     local zsh_path current_shell
     zsh_path="$(command -v zsh 2>/dev/null)" || return 1
     current_shell="$(getent passwd "$(id -un)" | cut -d: -f7)"
     [ -n "$current_shell" ] || return 1
-    # /bin é link para /usr/bin no Ubuntu: compara os caminhos resolvidos.
+    # /bin é link para /usr/bin no Ubuntu e no Arch: compara os caminhos resolvidos.
     [ "$(readlink -f "$current_shell")" = "$(readlink -f "$zsh_path")" ]
 }
 
 # Plugins externos clonados em ~/.oh-my-zsh/custom/plugins (nome=repositório).
-# history-substring-search já vem junto do Oh My Zsh; autojump vem do apt.
+# history-substring-search já vem junto do Oh My Zsh; autojump vem do apt (ou do AUR no Arch).
 ZSH_CUSTOM_DIR="${ZSH_CUSTOM:-$HOME/.oh-my-zsh/custom}"
 ZSH_EXTERNAL_PLUGINS=(
     "zsh-autosuggestions=https://github.com/zsh-users/zsh-autosuggestions"
@@ -114,6 +139,20 @@ check_zsh_plugins() {
     done
 }
 
+# Arch: pacote nodejs-lts-* cuja versão major é a LTS atual (ex.: nodejs-lts-krypton para 24).
+find_node_lts_pkg() {
+    local pkg major
+    for pkg in $(pacman -Ssq '^nodejs-lts-' 2>/dev/null); do
+        # LC_ALL=C: o rótulo "Version" sai traduzido (ex.: "Versão") em sistemas pt-BR.
+        major="$(LC_ALL=C pacman -Si "$pkg" | sed -n 's/^Version *: //p' | cut -d. -f1)"
+        if [ "$major" = "$NODE_LTS_MAJOR" ]; then
+            echo "$pkg"
+            return 0
+        fi
+    done
+    return 1
+}
+
 on_error() {
     local exit_code=$?
     print_error "A instalação falhou na linha ${BASH_LINENO[0]} (comando: ${BASH_COMMAND})."
@@ -123,7 +162,7 @@ on_error() {
 
 trap on_error ERR
 
-echo "🚀 Iniciando configuração completa do ambiente de desenvolvimento Ubuntu..."
+echo "🚀 Iniciando configuração completa do ambiente de desenvolvimento Linux..."
 echo "⏱️  Este processo pode levar alguns minutos..."
 echo ""
 
@@ -142,7 +181,7 @@ print_status "Validando acesso administrativo..."
 sudo -v
 
 # ====================================
-# 0. VERIFICAÇÃO DO SISTEMA OPERACIONAL (UBUNTU)
+# 0. VERIFICAÇÃO DO SISTEMA OPERACIONAL (UBUNTU/MINT OU ARCH/CACHYOS)
 # ====================================
 print_status "Verificando distribuição..."
 if [ ! -r /etc/os-release ]; then
@@ -153,38 +192,61 @@ fi
 # shellcheck disable=SC1091
 . /etc/os-release
 
-UBUNTU_CODENAME="${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}"
-if [ -z "$UBUNTU_CODENAME" ] && command_exists lsb_release; then
-    UBUNTU_CODENAME="$(lsb_release -cs)"
-fi
-if [ -z "$UBUNTU_CODENAME" ]; then
-    print_error "Não foi possível identificar o codename do Ubuntu."
+if command_exists apt-get; then
+    PKG_MANAGER=apt
+elif command_exists pacman; then
+    PKG_MANAGER=pacman
+else
+    print_error "Gerenciador de pacotes não suportado (esperado apt ou pacman)."
     exit 1
 fi
 
-print_success "Ubuntu detectado! (${PRETTY_NAME}, codename ${UBUNTU_CODENAME})"
+if [ "$PKG_MANAGER" = apt ]; then
+    UBUNTU_CODENAME="${UBUNTU_CODENAME:-${VERSION_CODENAME:-}}"
+    if [ -z "$UBUNTU_CODENAME" ] && command_exists lsb_release; then
+        UBUNTU_CODENAME="$(lsb_release -cs)"
+    fi
+    if [ -z "$UBUNTU_CODENAME" ]; then
+        print_error "Não foi possível identificar o codename do Ubuntu."
+        exit 1
+    fi
+
+    print_success "Ubuntu detectado! (${PRETTY_NAME}, codename ${UBUNTU_CODENAME})"
+else
+    print_success "Arch/CachyOS detectado! (${PRETTY_NAME})"
+fi
 echo ""
 
 # ====================================
 # 1. ATUALIZAÇÃO DO SISTEMA
 # ====================================
 print_status "Atualizando pacotes do sistema..."
-sudo -E apt-get update
-sudo -E apt-get upgrade -y
+if [ "$PKG_MANAGER" = apt ]; then
+    sudo -E apt-get update
+    sudo -E apt-get upgrade -y
+else
+    sudo pacman -Syu --noconfirm
+fi
 print_success "Sistema atualizado!"
 
 # ====================================
-# 2. DEPENDÊNCIAS BÁSICAS (+ repositório universe)
+# 2. DEPENDÊNCIAS BÁSICAS (+ repositório universe no apt)
 # ====================================
 print_status "Verificando/Instalando dependências básicas..."
-apt_install ca-certificates curl gnupg software-properties-common
+if [ "$PKG_MANAGER" = apt ]; then
+    pkg_install ca-certificates curl gnupg software-properties-common
+else
+    pkg_install ca-certificates curl gnupg
+fi
 register_validation "curl" check_curl
 
-# gh, autojump e diodon ficam no universe.
-if ! grep -rqsE '^(deb .*|Components:.*)\buniverse\b' /etc/apt/sources.list /etc/apt/sources.list.d/; then
-    print_status "Habilitando repositório universe..."
-    sudo add-apt-repository -y universe
-    sudo -E apt-get update
+# gh e autojump ficam no universe (apt).
+if [ "$PKG_MANAGER" = apt ]; then
+    if ! grep -rqsE '^(deb .*|Components:.*)\buniverse\b' /etc/apt/sources.list /etc/apt/sources.list.d/; then
+        print_status "Habilitando repositório universe..."
+        sudo add-apt-repository -y universe
+        sudo -E apt-get update
+    fi
 fi
 print_success "Dependências básicas instaladas!"
 
@@ -194,7 +256,7 @@ print_success "Dependências básicas instaladas!"
 register_validation "Git" check_git
 print_status "Verificando/Instalando Git..."
 if ! command_exists git; then
-    apt_install git
+    pkg_install git
     print_success "Git instalado!"
 else
     print_success "Git já está instalado!"
@@ -208,7 +270,7 @@ check_gh() { command_exists gh; }
 register_validation "GitHub CLI (gh)" check_gh
 print_status "Verificando/Instalando GitHub CLI (gh)..."
 if ! check_gh; then
-    apt_install gh
+    pkg_install_as gh github-cli
     hash -r
     command_exists gh
     print_success "GitHub CLI instalado! ($(gh --version | head -n1))"
@@ -246,24 +308,27 @@ else
 fi
 
 # ====================================
-# 5. DOCKER (repositório oficial para Ubuntu)
-# Versões recém-lançadas do Ubuntu podem ainda não ter repositório oficial;
-# nesse caso usa os pacotes do próprio Ubuntu (docker.io + compose v2).
+# 5. DOCKER
+# No apt: repositório oficial para Ubuntu. Versões recém-lançadas do Ubuntu
+# podem ainda não ter repositório oficial; nesse caso usa docker.io + compose v2.
+# No Arch: pacotes oficiais docker, docker-compose e docker-buildx.
 # ====================================
 register_validation "Docker Engine + Compose" check_docker
 print_status "Verificando/Instalando Docker Engine e Docker Compose..."
 if ! check_docker; then
-    if curl -fsSL -o /dev/null "https://download.docker.com/linux/ubuntu/dists/${UBUNTU_CODENAME}/Release"; then
+    if [ "$PKG_MANAGER" = pacman ]; then
+        pkg_install docker docker-compose docker-buildx
+    elif curl -fsSL -o /dev/null "https://download.docker.com/linux/ubuntu/dists/${UBUNTU_CODENAME}/Release"; then
         sudo install -m 0755 -d /etc/apt/keyrings
         sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
         sudo chmod a+r /etc/apt/keyrings/docker.asc
         echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu ${UBUNTU_CODENAME} stable" \
             | sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
         sudo -E apt-get update
-        apt_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+        pkg_install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
     else
         print_warning "Repositório oficial do Docker indisponível para '${UBUNTU_CODENAME}'; usando pacotes do Ubuntu."
-        apt_install docker.io docker-compose-v2 docker-buildx
+        pkg_install docker.io docker-compose-v2 docker-buildx
     fi
 
     # Atualiza o cache de comandos do shell e comprova os executáveis.
@@ -284,9 +349,10 @@ sudo docker info >/dev/null
 print_success "Serviço Docker ativo e usuário adicionado ao grupo docker!"
 
 # ====================================
-# 6. NODE.JS LTS (NodeSource, linha LTS mais recente)
+# 6. NODE.JS LTS
 # O setup_lts.x do NodeSource sempre aponta para a LTS ativa; o major dela
-# é lido do próprio script para validar a versão instalada.
+# é lido do próprio script e vale para as duas distros.
+# No apt: repositório NodeSource. No Arch: pacote nodejs-lts-* com esse major.
 # ====================================
 nodesource_setup_tmp="$(mktemp)"
 curl -fsSL https://deb.nodesource.com/setup_lts.x -o "$nodesource_setup_tmp"
@@ -301,15 +367,23 @@ register_validation "Node.js ${NODE_LTS_MAJOR} LTS" check_node
 register_validation "npm" check_npm
 print_status "Verificando/Instalando Node.js ${NODE_LTS_MAJOR} LTS..."
 if ! check_node || ! command_exists npm; then
-    # O npm separado do Ubuntu conflita com o nodejs do NodeSource (que já traz npm).
-    if package_installed npm; then
-        print_warning "Removendo o pacote npm do Ubuntu (conflita com o Node.js do NodeSource)..."
-        sudo -E apt-get remove -y npm
-    fi
+    if [ "$PKG_MANAGER" = pacman ]; then
+        node_lts_pkg="$(find_node_lts_pkg)" || {
+            print_error "Não encontrei nos repositórios um pacote nodejs-lts da linha ${NODE_LTS_MAJOR}."
+            exit 1
+        }
+        pkg_install "$node_lts_pkg" npm
+    else
+        # O npm separado do Ubuntu conflita com o nodejs do NodeSource (que já traz npm).
+        if package_installed npm; then
+            print_warning "Removendo o pacote npm do Ubuntu (conflita com o Node.js do NodeSource)..."
+            sudo -E apt-get remove -y npm
+        fi
 
-    # Configura o repositório NodeSource da LTS e instala/atualiza o nodejs.
-    sudo -E bash "$nodesource_setup_tmp"
-    apt_install nodejs
+        # Configura o repositório NodeSource da LTS e instala/atualiza o nodejs.
+        sudo -E bash "$nodesource_setup_tmp"
+        pkg_install nodejs
+    fi
 
     hash -r
     if ! command_exists node || ! command_exists npm; then
@@ -338,7 +412,7 @@ register_validation "Zsh como shell padrão" check_zsh_login_shell
 
 print_status "Verificando/Instalando Zsh..."
 if ! command_exists zsh; then
-    apt_install zsh
+    pkg_install zsh
     hash -r
     if ! command_exists zsh; then
         print_error "O Zsh não ficou disponível após a instalação."
@@ -373,7 +447,15 @@ else
 fi
 
 print_status "Instalando plugins do Zsh (autosuggestions, completions, syntax highlighting)..."
-apt_install autojump
+if [ "$PKG_MANAGER" = apt ]; then
+    pkg_install autojump
+elif command_exists paru; then
+    # autojump não está nos repositórios oficiais do Arch: vem do AUR, via paru.
+    paru -S --needed autojump
+else
+    print_error "autojump está no AUR e o paru não foi encontrado. Instale o paru ou o autojump manualmente."
+    exit 1
+fi
 for entry in "${ZSH_EXTERNAL_PLUGINS[@]}"; do
     plugin_dir="$ZSH_CUSTOM_DIR/plugins/${entry%%=*}"
     if [ -d "$plugin_dir" ]; then
@@ -411,35 +493,6 @@ else
 fi
 
 # ====================================
-# 6.2 NEOVIM (nvim)
-# ====================================
-check_nvim() { command_exists nvim; }
-register_validation "Neovim (nvim)" check_nvim
-print_status "Verificando/Instalando Neovim..."
-if ! check_nvim; then
-    apt_install neovim
-    hash -r
-    command_exists nvim
-    print_success "Neovim instalado! ($(nvim --version | head -n1))"
-else
-    print_success "Neovim já está instalado! ($(nvim --version | head -n1))"
-fi
-
-# ====================================
-# 6.3 DIODON (gerenciador de área de transferência)
-# ====================================
-register_validation "Diodon (clipboard)" check_diodon
-print_status "Verificando/Instalando Diodon..."
-if ! check_diodon; then
-    apt_install diodon
-    hash -r
-    command_exists diodon
-    print_success "Diodon instalado!"
-else
-    print_success "Diodon já está instalado!"
-fi
-
-# ====================================
 # 7. VALIDAÇÃO FINAL (item a item)
 # ====================================
 run_validations
@@ -454,8 +507,6 @@ print_success "Todas as ferramentas foram instaladas e validadas com sucesso!"
 echo ""
 echo "🔄 Faça logout/login para aplicar as configurações do Docker (grupo docker)"
 echo "🔄 Faça logout/login para entrar no seu novo terminal padrão (zsh + Oh My Zsh)"
-echo "📋 Diodon: crie um atalho em Configurações > Teclado > Atalhos personalizados"
-echo "   (comando: /usr/bin/diodon, atalho sugerido: Super + V)"
 echo ""
 echo "🔧 VERSÕES INSTALADAS:"
 if command_exists git;    then echo "   Git:        $(git --version)"; fi
@@ -465,9 +516,7 @@ if command_exists node;   then echo "   Node.js:    $(node --version)"; fi
 if command_exists npm;    then echo "   NPM:        $(npm --version)"; fi
 if command_exists zsh;    then echo "   Zsh:        $(zsh --version)"; fi
 if check_omz;             then echo "   Oh My Zsh:  $(git -C "$HOME/.oh-my-zsh" describe --tags 2>/dev/null || echo 'instalado')"; fi
-if command_exists nvim;   then echo "   Neovim:     $(nvim --version | head -n1)"; fi
 if command_exists gh;     then echo "   GitHub CLI: $(gh --version | head -n1)"; fi
-if package_installed diodon; then echo "   Diodon:     $(dpkg-query -W -f='${Version}' diodon)"; fi
 echo ""
 
 echo "🔑 Para autenticar no GitHub, execute: gh auth login"

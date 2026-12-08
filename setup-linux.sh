@@ -140,11 +140,13 @@ check_zsh_plugins() {
 }
 
 # Arch: pacote nodejs-lts-* cuja versão major é a LTS atual (ex.: nodejs-lts-krypton para 24).
+# Se a linha atual ainda não tem pacote nodejs-lts-*, usa o pacote nodejs (versão atual, que vira LTS).
 find_node_lts_pkg() {
     local pkg major
-    for pkg in $(pacman -Ssq '^nodejs-lts-' 2>/dev/null); do
+    for pkg in $(pacman -Ssq '^nodejs-lts-' 2>/dev/null) nodejs; do
         # LC_ALL=C: o rótulo "Version" sai traduzido (ex.: "Versão") em sistemas pt-BR.
-        major="$(LC_ALL=C pacman -Si "$pkg" | sed -n 's/^Version *: //p' | cut -d. -f1)"
+        # head -n1: pacman -Si lista o mesmo pacote em cada repositório (ex.: cachyos-v3 e extra).
+        major="$(LC_ALL=C pacman -Si "$pkg" | sed -n 's/^Version *: //p' | head -n1 | cut -d. -f1)"
         if [ "$major" = "$NODE_LTS_MAJOR" ]; then
             echo "$pkg"
             return 0
